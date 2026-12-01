@@ -17,6 +17,7 @@ from .backend import Backend, warmup
 from .calibration import Calibration
 from .engine import DecisionEngine
 from .hub import model_path
+from .placement import GiB
 from .profiles import Profiles
 
 
@@ -30,11 +31,15 @@ class ThalamusDecision:
         self.engine = engine
 
     @classmethod
-    def load(cls, source=None, device="cuda", profiles=(), depmap=True, warm=False) -> "ThalamusDecision":
+    def load(cls, source=None, device="cuda", profiles=(), depmap=True, warm=False,
+             gpu_memory=None) -> "ThalamusDecision":
+        """``gpu_memory``: GiB of GPU memory to use (default: all that is free); the weights that do not fit stay in
+        host memory, with the same answers."""
         folder = model_path(source)
-        backend = Backend(folder, device=device)
+        backend = Backend(folder, device=device, gpu_memory=None if gpu_memory is None else int(gpu_memory * GiB))
+        max_tokens = 16384 if backend.max_prompt_tokens is None else min(16384, backend.max_prompt_tokens)
         engine = DecisionEngine(backend, Calibration(folder / "CALIBRATION.json"), Profiles(folder, depmap=depmap),
-                                model_name(folder))
+                                model_name(folder), max_tokens=max_tokens)
         for f in profiles:
             engine.profiles.load_npz(f)
         if warm:

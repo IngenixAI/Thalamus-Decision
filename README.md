@@ -53,7 +53,9 @@ These are the rules of Thalamus-Reasoning's chat.
 
 ## Install
 
-You need Linux with an NVIDIA GPU of at least 24 GB, and Python 3.11–3.13.
+You need Linux with an NVIDIA GPU and Python 3.11–3.13. A 24 GB GPU holds every weight; on a 16 GB GPU only the input
+embeddings move to host memory, and smaller GPUs stream part of the model from host memory, with the same answers (see
+[GPUs with less memory](#gpus-with-less-memory)).
 
 ```bash
 git clone https://github.com/IngenixAI/Thalamus-Decision.git && cd Thalamus-Decision
@@ -76,6 +78,49 @@ Model files (about 19 GB) are downloaded from the Hub on first use. To fetch the
 hf download ingenix/Thalamus-Decision-9B --local-dir Thalamus-Decision-9B
 export THALAMUS_DECISION_HOME=$PWD/Thalamus-Decision-9B
 ```
+
+## GPUs with less memory
+
+The checkpoint holds 18.4 GB of bf16 weights, but the readout needs less of them on the GPU. At start-up the engine
+places the rest where it costs least, within the free GPU memory (or `--gpu-memory GiB`, `ThalamusDecision.load(...,
+gpu_memory=GiB)`):
+
+- **Output layer.** Only the rows of the 255 option codes are read, so the other 267k rows (2.2 GB) are never loaded,
+  on any GPU.
+- **Input embeddings** (2.2 GB) stay in host memory when the GPU is short: a forward gathers its tokens' rows there
+  and copies them over.
+- **Decoder layers** that still do not fit live in page-locked host memory. Two GPU buffers take turns: while the GPU
+  runs one streamed layer, the next one is copied in on a side stream. Streamed layers are spread over the depth, so
+  each copy overlaps the layers in between.
+- **Packed forwards** are capped at the largest shape bucket that fits beside the weights; the engine rejects a
+  longer prompt (HTTP 422) instead of running out of memory.
+
+None of this changes the arithmetic: the same kernels read the same values, so the logits are bit-identical to a
+model held entirely on the GPU (`tests/test_placement.py`; on Thalamus-Decision-9B, with 0, 4, 8, 16 and 32 layers
+streamed). The start-up line says what went where:
+
+```
+loaded Thalamus-Decision-9B from ... (packed readout: True; 13.1 GiB on the GPU, input embeddings in host memory, forwards up to 4096 tokens)
+```
+
+On a 16 GB GPU every decoder layer stays on the GPU. Streaming starts below about 14.2 GiB of free memory; the model
+runs on as little as 3 GiB. Measured on an RTX 4060 Ti 16 GB (PCIe 4.0 x8, 12.5 GB/s from host memory), with the
+input embeddings in host memory:
+
+| decoder layers streamed | weights on the GPU | packed: 4,096-token forward (40 prompts) | unpacked: one 85-token prompt |
+|---|---|---|---|
+| 0 of 32 | 13.1 GiB | 1.73 s | 379 ms |
+| 4 | 12.2 GiB | 1.71 s | 509 ms |
+| 8 | 10.6 GiB | 1.73 s | 554 ms |
+| 16 | 7.5 GiB | 1.79 s | 747 ms |
+| 32 | 1.0 GiB | 1.82 s | 1,178 ms |
+
+- **Packed** (Linux with the `fast` extra; measured in WSL2): a forward computes for longer than its copies take, so
+  even streaming every layer costs 5%.
+- **Unpacked** (Windows, no FlashAttention): each prompt copies the streamed layers once, and on Windows the copies
+  slow the thousands of small kernel launches of a short prompt.
+- **Host memory** holds the embeddings and 0.43 GB per streamed layer. Loading reads each tensor straight to its
+  place: the peak host memory during loading fell from 35 GiB to 7.5 GiB.
 
 ## Prepare your own profiles
 
@@ -151,6 +196,7 @@ uv run td-serve --model ingenix/Thalamus-Decision-9B --profiles mine.npz --host 
 | `--mcp on\|off` | on | MCP at `/mcp` |
 | `--host`, `--port` | 127.0.0.1, 8000 | `--host 0.0.0.0` accepts other machines |
 | `--log-decisions FILE` | none | one JSON line per request, without vectors |
+| `--gpu-memory GiB` | all that is free | GPU memory to use; weights that do not fit stay in host memory |
 
 ### `POST /v1/decide`
 
@@ -299,6 +345,9 @@ TD_TEST_MODEL=/path/to/Thalamus-Decision-9B uv run pytest -q    # CPU: profiles,
   It then ran at 27 decisions/s on one H100.
 - **`tr-embed` vectors.** With every profile in the form `tr-embed` writes, the 82 held-out profile sets scored as in
   the evaluation pipeline (+0.06 points, 95% CI −0.10 to +0.23).
+- **Placement.** `tests/test_placement.py` builds a small random Qwen3.5 checkpoint (no model folder needed). On a
+  GPU, its logits must be bit-identical with every weight on the GPU, the embeddings in host memory and decoder
+  layers streamed from host memory.
 
 ## Limitations
 

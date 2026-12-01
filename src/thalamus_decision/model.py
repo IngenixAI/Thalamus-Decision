@@ -14,8 +14,11 @@ The readout is the one the model was calibrated with:
 * batch invariance: every packed forward is padded to at least ``MIN_PACK`` tokens with an isolated filler, every
   profile is projected on its own and the option-code logits are computed in float32, so an answer does not depend on
   what else is in the batch;
-* only the answer positions go through the output layer.
+* only the answer positions go through the output layer, and only its option-code rows are loaded;
+* on a GPU smaller than the weights, the input embeddings and some decoder layers stay in host memory
+  (``placement.py``): the same kernels read the same values, so the logits do not change.
 """
+import contextlib
 import json
 from pathlib import Path
 from types import MethodType
@@ -23,6 +26,8 @@ from types import MethodType
 import numpy as np
 import torch
 import torch.nn as nn
+
+from .placement import MARGIN, RESERVE_TOKENS, LayerStream, Placement, activation_bytes, aligned, free_memory, plan
 
 OMICS = "<omics>"
 OMICS_SPAN = "<|vision_start|><|image_pad|><|vision_end|>"
@@ -47,13 +52,31 @@ class OmicsProjection(nn.Module):
         return self.linear(x.to(self.linear.weight.dtype))
 
 
+class Readout:
+    """The output-layer rows the readout reads: row r of ``weight`` is token ``ids[r]`` (``ids`` None: every token)."""
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None = None, ids=None):
+        self.weight, self.bias = weight, bias
+        self.row = None if ids is None else {int(t): r for r, t in enumerate(ids)}
+
+    def index(self, token_ids, device) -> torch.Tensor:
+        rows = token_ids if self.row is None else [self.row[int(t)] for t in token_ids]
+        return torch.as_tensor(rows, device=device)
+
+
 class DecisionModel(nn.Module):
-    def __init__(self, config: dict, language_model: nn.Module, projection: OmicsProjection, packed: bool):
+    def __init__(self, config: dict, language_model: nn.Module, projection: OmicsProjection, packed: bool,
+                 readout: Readout, device: torch.device, placement: Placement = Placement(),
+                 stream: LayerStream | None = None):
         super().__init__()
         self.config = config
         self.language_model = language_model
         self.omics_projection = projection
         self.packed = packed
+        self.readout = readout
+        self.device = device
+        self.placement = placement
+        self.stream = stream
         self.image_token_index = int(config["image_token_index"])
         self.pad_token_id = int(config.get("pad_token_id") or 0)
         self.input_dim = int(config["omics_input_dim"])
@@ -62,6 +85,28 @@ class DecisionModel(nn.Module):
     def model_inputs(self, vectors: np.ndarray) -> np.ndarray:
         """The projection's input: the 20,029-value profiles as tr-embed writes them."""
         return self._fill(vectors)
+
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        """Input embeddings of a CPU tensor of token ids, on the model's device. A table in host memory is gathered
+        there into page-locked memory and copied over."""
+        table = self.language_model.get_input_embeddings()
+        if table.weight.device == self.device:
+            return table(ids.to(self.device))
+        w = table.weight
+        out = torch.empty((ids.numel(), w.shape[1]), dtype=w.dtype, pin_memory=True)
+        torch.index_select(w, 0, ids.flatten(), out=out)
+        return out.view(*ids.shape, w.shape[1]).to(self.device, non_blocking=True)
+
+    def token_capacity(self, gpu_memory: int | None = None) -> int | None:
+        """Tokens of one forward that fit in the GPU memory left after loading (None: not on a GPU). ``gpu_memory``:
+        the bytes this model may use in all, if fewer than the GPU has."""
+        if self.device.type != "cuda":
+            return None
+        allocated = torch.cuda.memory_allocated(self.device)
+        free = torch.cuda.mem_get_info(self.device)[0] + torch.cuda.memory_reserved(self.device) - allocated
+        if gpu_memory is not None:
+            free = min(free, int(gpu_memory) - allocated)
+        return max(0, free - MARGIN) // activation_bytes(self.language_model.config.to_dict(), 1)
 
 
 def profile_filler(config: dict):
@@ -88,41 +133,124 @@ def flash_available() -> bool:
     return torch.cuda.is_available()
 
 
-def load_model(path, device="cuda", dtype=torch.bfloat16, packed=None) -> DecisionModel:
-    """The checkpoint in ``path`` on ``device``. ``packed`` (default: when FlashAttention 2, flash-linear-attention and
-    causal-conv1d are installed and a GPU is used) selects the packed varlen forward of the calibration readout."""
+@contextlib.contextmanager
+def _parameters_on_meta():
+    """Modules built inside get their parameters on the meta device (shapes only, no memory); buffers stay real."""
+    register = nn.Module.register_parameter
+
+    def on_meta(module, name, param):
+        register(module, name, param)
+        if param is not None:
+            module._parameters[name] = nn.Parameter(param.to("meta"), requires_grad=param.requires_grad)
+
+    nn.Module.register_parameter = on_meta
+    try:
+        yield
+    finally:
+        nn.Module.register_parameter = register
+
+
+def _param_bytes(module: nn.Module, dtype) -> int:
+    return sum(aligned(p.numel() * (dtype if p.is_floating_point() else p.dtype).itemsize) for p in module.parameters())
+
+
+def load_model(path, device="cuda", dtype=torch.bfloat16, packed=None, readout_ids=None, gpu_memory=None,
+               placement=None) -> DecisionModel:
+    """The checkpoint in ``path`` on ``device``, each tensor read straight to where it stays.
+
+    ``packed`` (default: when FlashAttention 2, flash-linear-attention and causal-conv1d are installed and a GPU is
+    used) selects the packed varlen forward of the calibration readout. ``readout_ids``: the token ids the readout
+    reads (the option codes); only these rows of the output layer are loaded (default: all). ``placement`` (default:
+    planned for the free GPU memory, or ``gpu_memory`` bytes if fewer) keeps the input embeddings and some decoder
+    layers in host memory when the GPU cannot hold every weight."""
     from safetensors import safe_open
     from transformers import AutoConfig, AutoModelForCausalLM
     from transformers.initialization import no_init_weights
 
     path = Path(path)
     cfg = load_config(path)
-    packed = (flash_available() and str(device).startswith("cuda")) if packed is None else packed
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    packed = (flash_available() and device.type == "cuda") if packed is None else packed
     llm = dict(cfg["llm_config"])
     llm_cfg = AutoConfig.for_model(llm.get("model_type", "qwen3_5_text")).from_dict(llm)
     attn = "flash_attention_2" if packed else "sdpa"
-    with no_init_weights():
+    with no_init_weights(), _parameters_on_meta():
         lm = AutoModelForCausalLM.from_config(llm_cfg, dtype=dtype, attn_implementation=attn)
     files = sorted(path.glob("model*.safetensors"))
     if not files:
         raise FileNotFoundError(f"no model*.safetensors in {path}")
-    proj_state, lm_state = {}, {}
+    rows = None if readout_ids is None else [int(t) for t in readout_ids]
+    hidden = int(llm["hidden_size"])
+    lm.lm_head = None  # the readout keeps its rows outside the language model
+    proj = OmicsProjection(int(cfg["omics_input_dim"]), hidden, bool(cfg.get("projection_bias", True)),
+                           cfg.get("omics_input_slices"))
+    layers = list(lm.model.layers)
+    if placement is None:
+        placement = Placement()
+        if device.type == "cuda":
+            layer_bytes = [_param_bytes(layer, dtype) for layer in layers]
+            embed_bytes = _param_bytes(lm.model.embed_tokens, dtype)
+            readout_bytes = aligned((int(llm["vocab_size"]) if rows is None else len(rows)) * hidden * dtype.itemsize)
+            other = _param_bytes(lm, dtype) - sum(layer_bytes) - embed_bytes + _param_bytes(proj, dtype) + readout_bytes
+            free = free_memory(device)
+            budget = free if gpu_memory is None else min(free, int(gpu_memory))
+            placement = plan(layer_bytes, other, embed_bytes, budget, activation_bytes(llm, RESERVE_TOKENS) + MARGIN)
+    stream = LayerStream([layers[i] for i in placement.streamed], device, dtype) if placement.streamed else None
+    streamed = {i: j for j, i in enumerate(placement.streamed)}
+    expected = set(lm.state_dict(keep_vars=True))
+    seen, unexpected, proj_state, head = set(), [], {}, {}
     for f in files:
         with safe_open(f, "pt") as h:
             for k in h.keys():
                 if k.startswith("omics_projection."):
                     proj_state[k[len("omics_projection."):]] = h.get_tensor(k)
-                elif k.startswith("language_model."):
-                    lm_state[k[len("language_model."):]] = h.get_tensor(k)
-    lm.load_state_dict(lm_state, strict=True)
-    proj = OmicsProjection(int(cfg["omics_input_dim"]), int(llm["hidden_size"]), bool(cfg.get("projection_bias", True)),
-                           cfg.get("omics_input_slices"))
+                    continue
+                if not k.startswith("language_model."):
+                    unexpected.append(k)
+                    continue
+                name = k[len("language_model."):]
+                if name.startswith("lm_head."):
+                    sl = h.get_slice(k)
+                    head[name[len("lm_head."):]] = h.get_tensor(k) if rows is None else torch.cat(
+                        [sl[r:r + 1] for r in rows])
+                    continue
+                if name not in expected:
+                    unexpected.append(k)
+                    continue
+                seen.add(name)
+                parts = name.split(".", 3)
+                if parts[:2] == ["model", "layers"] and int(parts[2]) in streamed:
+                    stream.host_tensor(streamed[int(parts[2])], parts[3]).copy_(h.get_tensor(k))
+                    continue
+                t = h.get_tensor(k)
+                t = t.to(dtype) if t.is_floating_point() else t
+                if not (placement.embed_on_host and name == "model.embed_tokens.weight"):
+                    t = t.to(device)
+                owner, _, attr = name.rpartition(".")
+                mod = lm.get_submodule(owner)
+                if attr in mod._parameters:
+                    mod._parameters[attr] = nn.Parameter(t, requires_grad=False)
+                else:
+                    mod._buffers[attr] = t
+    missing = sorted(expected - seen) + ([] if "weight" in head else ["lm_head.weight"])
+    if missing or unexpected:
+        raise RuntimeError(f"checkpoint {path} does not match the model: missing {missing[:5]}, "
+                           f"unexpected {unexpected[:5]}")
+    for mod in lm.modules():  # buffers built with the model (rotary frequencies), cast as Module.to(dtype) casts them
+        for n, b in mod._buffers.items():
+            if b is not None:
+                mod._buffers[n] = b.to(device=device, dtype=dtype if b.is_floating_point() else b.dtype)
     proj.load_state_dict(proj_state, strict=True)
+    proj.to(device=device, dtype=dtype)
+    readout = Readout(head["weight"].to(device=device, dtype=dtype),
+                      head["bias"].to(device=device, dtype=dtype) if "bias" in head else None, rows)
     if packed and llm.get("model_type") == "qwen3_5_text":
-        for layer in lm.model.layers:
+        for layer in layers:
             if layer.layer_type == "linear_attention":
                 layer.forward = MethodType(_packed_decoder_forward, layer)
-    return DecisionModel(cfg, lm, proj, packed).to(device=device, dtype=dtype).eval()
+    return DecisionModel(cfg, lm, proj, packed, readout, device, placement, stream).eval()
 
 
 # ---- packed (varlen) forward of the Qwen3.5 decoder ---------------------------------------------------------------------
@@ -191,7 +319,7 @@ def answer_hidden(model: DecisionModel, seqs, vectors=None, min_pack=MIN_PACK):
     """Final hidden state at the last token of every prompt. ``seqs``: token id lists; ``vectors``: (P, input_dim)
     model inputs of all profiles in order of their tokens (or None)."""
     lm = model.language_model
-    dev = next(lm.parameters()).device
+    dev = model.device
     n_marks = sum(s.count(model.image_token_index) for s in seqs)
     if n_marks != (0 if vectors is None else len(vectors)):
         raise ValueError(f"{n_marks} profile tokens in the prompts for {0 if vectors is None else len(vectors)} vectors")
@@ -204,23 +332,23 @@ def answer_hidden(model: DecisionModel, seqs, vectors=None, min_pack=MIN_PACK):
     if not model.packed:
         out, k = [], 0
         for s in seqs:
-            ids = torch.tensor([s], device=dev)
-            emb = lm.get_input_embeddings()(ids)
+            ids = torch.tensor([s])
+            emb = model.embed(ids)
             mask = ids == model.image_token_index
             m = int(mask.sum())
             if m:
                 emb = emb.clone()
-                emb[mask] = rows[k:k + m].to(emb.dtype)
+                emb[mask.to(dev)] = rows[k:k + m].to(emb.dtype)
                 k += m
             out.append(lm.model(inputs_embeds=emb, use_cache=False, return_dict=True).last_hidden_state[0, -1])
         return torch.stack(out)
     total = sum(map(len, seqs))
     fill = [model.pad_token_id] * (min_pack - total) if total < min_pack else []
-    ids = torch.tensor([[t for s in seqs for t in s] + fill], device=dev)
+    ids = torch.tensor([[t for s in seqs for t in s] + fill])
     pos = torch.tensor([[p for s in seqs for p in range(len(s))] + list(range(len(fill)))], device=dev)
-    emb = lm.get_input_embeddings()(ids)
+    emb = model.embed(ids)
     if n_marks:
-        mask = ids == model.image_token_index
+        mask = (ids == model.image_token_index).to(dev)
         emb = emb.clone()
         emb[mask] = rows.to(emb.dtype)
     h = _packed_last_hidden(lm.model, emb, pos)
@@ -230,12 +358,12 @@ def answer_hidden(model: DecisionModel, seqs, vectors=None, min_pack=MIN_PACK):
 
 def code_logits(model: DecisionModel, h, code_ids):
     """float32 logits of the given option codes at the answer positions."""
-    head = model.language_model.lm_head
-    idx = torch.as_tensor(code_ids, device=h.device)
+    readout = model.readout
+    idx = readout.index(code_ids, h.device)
     with torch.autocast(h.device.type, enabled=False):
-        out = h.float() @ head.weight[idx].float().T
-        if getattr(head, "bias", None) is not None:
-            out = out + head.bias[idx].float()
+        out = h.float() @ readout.weight[idx].float().T
+        if readout.bias is not None:
+            out = out + readout.bias[idx].float()
     return out
 
 

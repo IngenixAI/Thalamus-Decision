@@ -16,6 +16,7 @@ import torch
 
 from . import prompt
 from .model import MIN_PACK, OMICS, OMICS_SPAN, PROFILE_DIM, answer_scores, load_model, load_tokenizer
+from .placement import GiB
 
 BUCKETS = [4096 * i for i in range(1, 9)] + [32768 + 8192 * i for i in range(1, 5)]
 
@@ -23,6 +24,12 @@ BUCKETS = [4096 * i for i in range(1, 9)] + [32768 + 8192 * i for i in range(1, 
 def bucket_of(n, buckets=BUCKETS):
     """The smallest bucket of at least n tokens (beyond the largest: n rounded up to a multiple of 8192)."""
     return next((b for b in buckets if b >= n), -(-n // 8192) * 8192)
+
+
+def bucket_floor(n, buckets=BUCKETS):
+    """The largest bucket of at most n tokens (beyond the largest: n rounded down to a multiple of 8192); at least the
+    smallest bucket."""
+    return n // 8192 * 8192 if n > buckets[-1] else max([b for b in buckets if b <= n], default=buckets[0])
 
 
 class EngineOOM(RuntimeError):
@@ -51,20 +58,37 @@ def plan(lengths, max_rows, max_tokens):
 
 
 class Backend:
-    def __init__(self, model_dir, device="cuda", min_pack=MIN_PACK, max_rows=64, max_tokens=65536, packed=None):
+    def __init__(self, model_dir, device="cuda", min_pack=MIN_PACK, max_rows=64, max_tokens=65536, packed=None,
+                 gpu_memory=None):
         self.tok = load_tokenizer(model_dir)
-        self.model = load_model(model_dir, device=device, dtype=torch.bfloat16, packed=packed)
         self.table = prompt.code_table(self.tok)
+        self.model = load_model(model_dir, device=device, dtype=torch.bfloat16, packed=packed, readout_ids=self.table,
+                                gpu_memory=gpu_memory)
         self.image_token = self.model.image_token_index
         if self.tok.convert_tokens_to_ids("<|image_pad|>") != self.image_token:
             raise SystemExit("the tokenizer and the checkpoint disagree on the profile token")
         self.min_pack = min_pack if self.model.packed else 0
         self.max_rows = max_rows if self.model.packed else 8
-        self.max_tokens = max_tokens
+        # a packed forward is padded to a bucket: the largest bucket the GPU memory left by the weights holds bounds
+        # both a forward and a prompt (the engine rejects longer prompts instead of running out of memory). Unpacked
+        # forwards run one prompt each, and SDPA's memory may grow with its square: their limit is the engine's.
+        capacity = self.model.token_capacity(gpu_memory) if self.model.packed else None
+        self.max_tokens = max_tokens if capacity is None else min(max_tokens, bucket_floor(capacity))
+        self.max_prompt_tokens = None if capacity is None else self.max_tokens
         self.device = device
         self.forwards = 0
         self.warming = False
         self.slow = []  # (tokens, bucket, seconds) of forwards slower than 3 s: a shape that was not warmed
+
+    def describe(self) -> str:
+        """Where the weights are and how long a forward may be (the server logs it at start-up)."""
+        m = self.model
+        parts = [m.placement.describe(len(m.language_model.model.layers))]
+        if m.device.type == "cuda":
+            parts.insert(0, f"{torch.cuda.memory_allocated(m.device) / GiB:.1f} GiB on the GPU")
+        if self.max_prompt_tokens is not None:
+            parts.append(f"forwards up to {self.max_prompt_tokens} tokens")
+        return ", ".join(parts)
 
     @torch.inference_mode()
     def score(self, jobs):

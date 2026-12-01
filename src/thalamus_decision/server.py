@@ -177,18 +177,21 @@ def build_engine(a):
     from .calibration import Calibration
     from .engine import DecisionEngine
     from .hub import model_path
+    from .placement import GiB
     from .profiles import Profiles
     folder = model_path(a.model)
     name = a.name or model_name(folder)
     t0 = time.perf_counter()
-    backend = Backend(folder, device=a.device, max_rows=a.max_rows, max_tokens=a.max_forward_tokens)
-    print(f"loaded {name} from {folder} in {time.perf_counter() - t0:.0f}s (packed readout: {backend.model.packed})",
-          flush=True)
+    backend = Backend(folder, device=a.device, max_rows=a.max_rows, max_tokens=a.max_forward_tokens,
+                      gpu_memory=None if a.gpu_memory is None else int(a.gpu_memory * GiB))
+    print(f"loaded {name} from {folder} in {time.perf_counter() - t0:.0f}s (packed readout: {backend.model.packed}; "
+          f"{backend.describe()})", flush=True)
     profiles = Profiles(folder, depmap=a.depmap == "on", store_dir=a.profile_store, embed=a.embed == "on",
                         device=a.device)
     for f in a.profiles:
         print(f"loaded {len(profiles.load_npz(f))} samples from {f}", flush=True)
-    return DecisionEngine(backend, Calibration(folder / "CALIBRATION.json"), profiles, name, max_tokens=a.max_tokens,
+    max_tokens = a.max_tokens if backend.max_prompt_tokens is None else min(a.max_tokens, backend.max_prompt_tokens)
+    return DecisionEngine(backend, Calibration(folder / "CALIBRATION.json"), profiles, name, max_tokens=max_tokens,
                           batch_window_ms=a.batch_window_ms, max_batch_tokens=a.max_batch_tokens,
                           log_path=a.log_decisions)
 
@@ -206,9 +209,13 @@ def main(argv=None):
     ap.add_argument("--depmap", default="on", choices=["on", "off"], help="resolve DepMap cell-line names")
     ap.add_argument("--max-upload-mb", type=float, default=200)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--gpu-memory", type=float, default=None,
+                    help="GiB of GPU memory to use (default: all that is free); weights that do not fit stay in host "
+                         "memory, with the same answers")
     ap.add_argument("--max-tokens", type=int, default=16384, help="longest prompt (tokens) per question")
     ap.add_argument("--max-rows", type=int, default=64, help="prompts per packed forward")
-    ap.add_argument("--max-forward-tokens", type=int, default=65536, help="tokens per packed forward")
+    ap.add_argument("--max-forward-tokens", type=int, default=65536,
+                    help="tokens per packed forward (at most what fits in GPU memory beside the weights)")
     ap.add_argument("--max-batch-tokens", type=int, default=131072, help="tokens of one engine call")
     ap.add_argument("--batch-window-ms", type=float, default=3.0)
     ap.add_argument("--log-decisions", default=None, help="append one JSON line per request")
